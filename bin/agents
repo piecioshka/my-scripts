@@ -15,21 +15,68 @@ esac
 
 # Cache PATH check results
 function has_cmd() {
+    [ -n "$1" ] || return 1
     command -v "$1" >/dev/null 2>&1
 }
 
+# Maksymalny czas oczekiwania na wypisanie wersji przez jedno narzędzie
+VERSION_TIMEOUT_SECONDS=5
+
+# Uruchamia komendę z limitem czasu i bez stdin - narzędzie, które czeka
+# na wejście albo na sieć, nie może zablokować całego raportu.
+# Po przekroczeniu limitu zwraca kod 124 i puste wyjście.
+function run_with_timeout() {
+    if has_cmd timeout; then
+        timeout "${VERSION_TIMEOUT_SECONDS}" "$@" </dev/null 2>&1
+        return
+    fi
+
+    if has_cmd gtimeout; then
+        gtimeout "${VERSION_TIMEOUT_SECONDS}" "$@" </dev/null 2>&1
+        return
+    fi
+
+    # Fallback bez coreutils: komenda w tle, zabijana po przekroczeniu limitu
+    local output_file
+    output_file=$(mktemp)
+    "$@" </dev/null >"$output_file" 2>&1 &
+    local cmd_pid=$!
+
+    local waited=0
+    while kill -0 "$cmd_pid" 2>/dev/null; do
+        if [ "$waited" -ge "$VERSION_TIMEOUT_SECONDS" ]; then
+            kill -9 "$cmd_pid" 2>/dev/null || true
+            wait "$cmd_pid" 2>/dev/null || true
+            rm -f "$output_file"
+            return 124
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+
+    wait "$cmd_pid" 2>/dev/null || true
+    cat "$output_file"
+    rm -f "$output_file"
+}
+
+# Wypisuje numer wersji znaleziony w tekście (np. 1.2.3, 0.46.0-beta) albo nic.
+# Zawartość tekstu poza numerem jest odrzucana - narzędzia potrafią zamiast
+# wersji wypisać komunikat z linkiem do dokumentacji, a taki tekst nie ma czego
+# szukać w raporcie.
 function clean_version() {
     local text="$1"
-    # Szuka pierwszego ciągu znaków, który wygląda jak wersja (np. 1.2.3, 0.46.0-beta)
-    local version
-    version=$(echo "$text" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?(-[a-zA-Z0-9.]+)?' | head -n1 || true)
-    
-    if [ -n "$version" ]; then
-        echo "$version"
-    else
-        # Fallback: jeśli nie znaleziono wzorca, usuwamy tylko tekst w nawiasach i zbędne słowa
-        echo "$text" | sed -E 's/^[a-zA-Z -]+(version )?(is )?//g; s/ \(.*\)//g'
+    echo "$text" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?(-[a-zA-Z0-9.]+)?' | head -n1 || true
+}
+
+# Zwraca wersję z pakietu .app (macOS) albo nic, gdy nie ma pakietu
+function macos_app_version() {
+    local mac_path=$1
+
+    if [ "$OS" != "macos" ] || [ -z "$mac_path" ] || [ ! -d "$mac_path" ]; then
+        return 1
     fi
+
+    defaults read "${mac_path}/Contents/Info" CFBundleShortVersionString 2>/dev/null
 }
 
 function get_app_version() {
@@ -43,9 +90,24 @@ function get_app_version() {
 
     # 1. Sprawdź czy komenda jest w PATH
     if has_cmd "$cmd"; then
+        local output
         local version
-        version=$("$cmd" --version 2>&1 | head -n1 || echo "installed")
-        echo -e "${__COLOR_GREEN}$(clean_version "$version")${__COLOR_RESET}"
+        local status=0
+        output=$(run_with_timeout "$cmd" --version) || status=$?
+        if [ "$status" -eq 124 ]; then
+            # Komenda nie odpowiedziała - spróbuj jeszcze pakietu .app
+            version=$(macos_app_version "$mac_path" || echo "installed (timed out)")
+            echo -e "${__COLOR_GREEN}${version}${__COLOR_RESET}"
+            return
+        fi
+        version=$(clean_version "$output")
+        # Komenda bez numeru wersji (np. `lms` drukuje sam hash commita, a
+        # `copilot` link do dokumentacji) - wersja z pakietu .app jest wtedy
+        # bardziej użyteczna niż jej wyjście
+        if [ -z "$version" ]; then
+            version=$(macos_app_version "$mac_path" || echo "installed")
+        fi
+        echo -e "${__COLOR_GREEN}${version:-installed}${__COLOR_RESET}"
         return
     fi
 
@@ -54,8 +116,8 @@ function get_app_version() {
         macos)
             if [ -n "$mac_path" ] && [ -d "$mac_path" ]; then
                 local ver
-                ver=$(defaults read "${mac_path}/Contents/Info" CFBundleShortVersionString 2>/dev/null || echo "installed")
-                echo -e "${__COLOR_GREEN}${ver}${__COLOR_RESET}"
+                ver=$(macos_app_version "$mac_path" || echo "installed")
+                echo -e "${__COLOR_GREEN}${ver:-installed}${__COLOR_RESET}"
                 return
             fi
             ;;
@@ -83,37 +145,82 @@ function get_app_version() {
 function check_agent() {
     local name=$1
     local cmd=$2
-    local version_cmd=${3:-"$cmd --version"}
+    # Pozostałe argumenty to własna komenda wersji; domyślnie `<cmd> --version`
+    shift 2
+    local version_cmd=("$@")
+    if [ "${#version_cmd[@]}" -eq 0 ]; then
+        version_cmd=("$cmd" --version)
+    fi
 
     echo -ne "${__COLOR_BLUE}${name}:${__COLOR_RESET} "
     if has_cmd "$cmd"; then
+        local output
+        local status=0
+        output=$(run_with_timeout "${version_cmd[@]}") || status=$?
+        if [ "$status" -eq 124 ]; then
+            echo -e "${__COLOR_GRAY_LIGHT}installed (timed out)${__COLOR_RESET}"
+            return
+        fi
         local version
-        version=$($version_cmd 2>&1 | head -n1 || echo "installed")
-        echo -e "${__COLOR_GREEN}$(clean_version "$version")${__COLOR_RESET}"
+        version=$(clean_version "$output")
+        echo -e "${__COLOR_GREEN}${version:-installed}${__COLOR_RESET}"
     else
         echo -e "${__COLOR_GRAY_LIGHT}not found${__COLOR_RESET}"
     fi
 }
 
-function check_gh_extension() {
-    local name=$1
-    local ext=$2
+# GitHub Copilot CLI rozdaje się trzema drogami i każda daje inną instalację:
+# samodzielną binarkę `copilot` (npm @github/copilot, obecnie zalecana), kopię
+# pobraną przez `gh copilot` do ~/.local/share/gh/copilot oraz wycofane
+# rozszerzenie `gh-copilot`. Sprawdzamy wszystkie trzy.
+function check_copilot_cli() {
+    local name="GitHub Copilot CLI"
 
     echo -ne "${__COLOR_BLUE}${name}:${__COLOR_RESET} "
-    if has_cmd gh; then
-        if gh extension list | grep -q "$ext"; then
-            echo -e "${__COLOR_GREEN}installed (gh extension)${__COLOR_RESET}"
-        else
-            echo -e "${__COLOR_GRAY_LIGHT}not found${__COLOR_RESET}"
+
+    # 1. Samodzielna binarka w PATH
+    if has_cmd copilot; then
+        local output
+        local version
+        local status=0
+        output=$(run_with_timeout copilot --version) || status=$?
+        if [ "$status" -eq 124 ]; then
+            echo -e "${__COLOR_GRAY_LIGHT}installed (timed out)${__COLOR_RESET}"
+            return
         fi
-    else
-        echo -e "${__COLOR_GRAY_LIGHT}gh not found${__COLOR_RESET}"
+        version=$(clean_version "$output")
+        echo -e "${__COLOR_GREEN}${version:-installed}${__COLOR_RESET}"
+        return
     fi
+
+    # 2. Kopia pobrana przez `gh copilot`
+    local gh_data_dir="${XDG_DATA_HOME:-${HOME}/.local/share}/gh/copilot"
+    if [ -d "$gh_data_dir" ]; then
+        echo -e "${__COLOR_GREEN}installed (downloaded by gh)${__COLOR_RESET}"
+        return
+    fi
+
+    # 3. Wycofane rozszerzenie gh-copilot
+    if has_cmd gh; then
+        local extensions
+        local status=0
+        extensions=$(run_with_timeout gh extension list) || status=$?
+        if [ "$status" -eq 124 ]; then
+            echo -e "${__COLOR_GRAY_LIGHT}unknown (gh timed out)${__COLOR_RESET}"
+            return
+        fi
+        if echo "$extensions" | grep -q "gh-copilot"; then
+            echo -e "${__COLOR_GREEN}installed (gh extension)${__COLOR_RESET}"
+            return
+        fi
+    fi
+
+    echo -e "${__COLOR_GRAY_LIGHT}not found${__COLOR_RESET}"
 }
 
 echo -e "${__COLOR_BOLD}AI Agents detection (${OS})${__COLOR_RESET}\n"
 
-# SEKCOJA: Desktop Apps
+# SEKCJA: Desktop Apps
 echo -e "${__COLOR_YELLOW}Desktop Applications:${__COLOR_RESET}"
 get_app_version "Antigravity" "agy" \
     "/Applications/Antigravity.app" \
@@ -130,7 +237,8 @@ get_app_version "Cursor" "cursor" \
     "%LOCALAPPDATA%/Programs/cursor" \
     "/opt/Cursor/cursor"
 
-get_app_version "GitHub Copilot" "copilot" \
+# Bez komendy: `copilot` w PATH to Copilot CLI, sprawdzany w sekcji CLI Agents
+get_app_version "GitHub Copilot" "" \
     "/Applications/GitHub Copilot.app" \
     "%LOCALAPPDATA%/Programs/github-copilot-app" \
     ""
@@ -138,12 +246,12 @@ get_app_version "GitHub Copilot" "copilot" \
 get_app_version "Jan" "jan" \
     "/Applications/Jan.app" \
     "%LOCALAPPDATA%/Programs/Jan" \
-    "~/.local/bin/jan"
+    "${HOME}/.local/bin/jan"
 
 get_app_version "LM Studio" "lms" \
     "/Applications/LM Studio.app" \
     "%LOCALAPPDATA%/Programs/LM Studio" \
-    "~/.local/bin/lms"
+    "${HOME}/.local/bin/lms"
 
 get_app_version "Perplexity" "perplexity-cli" \
     "/Applications/Perplexity.app" \
@@ -155,18 +263,18 @@ get_app_version "Windsurf" "windsurf" \
     "%LOCALAPPDATA%/Programs/Windsurf" \
     "/opt/Windsurf/windsurf"
 
-# SEKCOJA: CLI Agents
+# SEKCJA: CLI Agents
 echo -e "\n${__COLOR_YELLOW}CLI Agents:${__COLOR_RESET}"
 check_agent "Aider" "aider"
 check_agent "Claude Code" "claude"
 check_agent "Cline" "cline"
 check_agent "Codex" "codex"
 check_agent "Gemini CLI" "gemini"
-check_gh_extension "GitHub Copilot CLI" "copilot"
+check_copilot_cli
 check_agent "Mistral CLI" "vibe"
 check_agent "Open Code" "opencode"
 
-# SEKCOJA: Additional Tools
+# SEKCJA: Additional Tools
 echo -e "\n${__COLOR_YELLOW}Additional Tools:${__COLOR_RESET}"
 check_agent "Aicommits" "aicommits"
 check_agent "Fabric" "fabric"
