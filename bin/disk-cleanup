@@ -5,25 +5,28 @@
 #   disk-cleanup --group pkg    # analyze only one group (see below)
 #   disk-cleanup --help         # show help
 #
-#   Groups (--group / -g), default: all groups
+#   Groups (--group / -g), default: all groups except browsers
 #     - pkg    npm, yarn, pnpm, bun, brew, docker
 #     - macos  Xcode DerivedData, CocoaPods
-#     - dev    pip, go, cargo, gradle, Playwright, Puppeteer
+#     - dev    pip, go, cargo, gradle
 #     - node   node_modules under ~/projects*
 #     - next   .next build caches under ~/projects*
+#     - browsers  Playwright and Puppeteer browsers (only when asked for by name)
 #
 #   PROJECTS_GLOB="$HOME/work*" disk-cleanup   # scan other dirs for node_modules/.next (default: ~/projects*)
 #
 # Frees up disk space by clearing developer and system caches: npm, brew, docker,
-# yarn/pnpm/bun, macOS system caches, other dev caches (pip, go, cargo, gradle,
-# Playwright, Puppeteer), plus node_modules and .next under ~/projects*.
+# yarn/pnpm/bun, macOS system caches, other dev caches (pip, go, cargo, gradle),
+# plus node_modules and .next under ~/projects*.
 # Missing tools are skipped.
+# Playwright and Puppeteer browsers are kept unless you pass --group browsers,
+# because tests and PDF rendering fail without them.
 # Dry-run by default; nothing is deleted without --force.
 
 set -u
 
 FORCE=0
-GROUP=""   # pusty = wszystkie grupy; inaczej jedna z: pkg macos dev node next
+GROUP=""   # empty = all groups except browsers; otherwise one of: pkg macos dev node next browsers
 # Glob katalogów przeszukiwanych pod node_modules/.next (domyślnie wszystkie ~/projects*).
 PROJECTS_GLOB="${PROJECTS_GLOB:-$HOME/projects*}"
 
@@ -39,7 +42,7 @@ while [[ $# -gt 0 ]]; do
         -f|--force)
             FORCE=1; shift ;;
         -g|--group)
-            [[ -z "${2:-}" ]] && { echo "ERROR: --group requires a name (pkg, macos, dev, node, next)" >&2; exit 1; }
+            [[ -z "${2:-}" ]] && { echo "ERROR: --group requires a name (pkg, macos, dev, node, next, browsers)" >&2; exit 1; }
             GROUP="$2"; shift 2 ;;
         -h|--help)
             show_usage; exit 0 ;;
@@ -49,9 +52,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$GROUP" in
-    ""|pkg|macos|dev|node|next) ;;
+    ""|pkg|macos|dev|node|next|browsers) ;;
     *)
-        echo "ERROR: unknown group: $GROUP (use pkg, macos, dev, node or next)" >&2; exit 1 ;;
+        echo "ERROR: unknown group: $GROUP (use pkg, macos, dev, node, next or browsers)" >&2; exit 1 ;;
 esac
 
 # Czy dana grupa ma być uruchomiona? Pusty $GROUP = wszystkie.
@@ -272,6 +275,13 @@ if want_group dev; then
     if [[ -d "$HOME/.gradle/caches" ]]; then
         report "gradle caches" "rm -rf \"$HOME/.gradle/caches\"" "$HOME/.gradle/caches"
     fi
+fi
+
+# --- Test browsers (group: browsers) ---
+# Not part of the default run: Playwright tests and Puppeteer PDFs fail until the
+# browsers are downloaded again, so they go only when asked for by name.
+if [[ "$GROUP" == "browsers" ]]; then
+    section "Browsers"
 
     if [[ -d "$HOME/Library/Caches/ms-playwright" ]]; then
         report "Playwright browsers" "rm -rf \"$HOME/Library/Caches/ms-playwright\"" \
