@@ -42,7 +42,7 @@ set -gx PATH $HOME/projects/my-scripts/bin/ $PATH
 
 ### File & System
 
-- `disk-cleanup` — Free up disk space by clearing caches (npm, brew, docker, yarn/pnpm/bun, system & dev caches, and `node_modules` / `.next` under `~/projects*`); dry-run by default, `--force` to delete, `--group <pkg\|macos\|dev\|node\|next\|browsers>` to analyze one group; Playwright and Puppeteer browsers are deleted only with `--group browsers`
+- `disk-cleanup` — Free up disk space by clearing caches (npm, brew, docker, yarn/pnpm/bun, system, application & dev caches, logs, and `node_modules` / `.next` under `~/projects*`); dry-run by default, `--force` to delete, `--group <pkg\|macos\|apps\|dev\|logs\|node\|next>` to analyze one group; caches of a running application are left alone; test browsers, desktop builds, Chrome service workers and unused Docker volumes are deleted only when asked for by name (`--group <browsers\|builds\|chrome-sw\|volumes>`)
 - `group-images-by-exif-tag` — Group images by EXIF tag value (e.g., FocalLength, ISO, etc., requires `exiftool`)
 - `kill-port <port>` — Kill process running on port
 - `self-destruct` — Delete the current directory with everything in it (asks for confirmation)

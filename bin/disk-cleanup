@@ -5,36 +5,56 @@
 #   disk-cleanup --group pkg    # analyze only one group (see below)
 #   disk-cleanup --help         # show help
 #
-#   Groups (--group / -g), default: all groups except browsers
-#     - pkg    npm, yarn, pnpm, bun, brew, docker
-#     - macos  Xcode DerivedData, CocoaPods
-#     - dev    pip, go, cargo, gradle
+#   Groups (--group / -g), default: all groups except the opt-in ones
+#     - pkg    npm, npx, yarn, pnpm, bun, brew, docker
+#     - macos  Xcode DerivedData, CocoaPods, clang module cache
+#     - apps   Spotify, Chrome, Adobe Camera Raw, Electron apps, app updaters
+#     - dev    pip, go, cargo, gradle, node-gyp, Electron downloads, TypeScript,
+#              Node compile cache, Playwright transforms, nvm
+#     - logs   log files older than 7 days; live logs over 20 MB are emptied
 #     - node   node_modules under ~/projects*
 #     - next   .next build caches under ~/projects*
-#     - browsers  Playwright and Puppeteer browsers (only when asked for by name)
 #
-#   PROJECTS_GLOB="$HOME/work*" disk-cleanup   # scan other dirs for node_modules/.next (default: ~/projects*)
+#   Opt-in groups, run only when asked for by name:
+#     - browsers   Playwright and Puppeteer browsers
+#     - builds     electron-builder output and SwiftPM .build under ~/projects*
+#     - chrome-sw  service workers of every Chrome profile
+#     - volumes    Docker volumes that no container uses
+#
+#   PROJECTS_GLOB="$HOME/work*" disk-cleanup   # scan other dirs for node_modules/.next/builds (default: ~/projects*)
 #
 # Frees up disk space by clearing developer and system caches: npm, brew, docker,
-# yarn/pnpm/bun, macOS system caches, other dev caches (pip, go, cargo, gradle),
-# plus node_modules and .next under ~/projects*.
-# Missing tools are skipped.
-# Playwright and Puppeteer browsers are kept unless you pass --group browsers,
-# because tests and PDF rendering fail without them.
+# yarn/pnpm/bun, macOS and application caches, other dev caches (pip, go, cargo,
+# gradle, node-gyp), logs, plus node_modules and .next under ~/projects*.
+# Missing tools are skipped. Caches of a running application are left alone.
+# Opt-in groups delete things that cost more to get back: tests and PDF rendering
+# fail without the browsers, desktop apps must be built again, websites lose their
+# offline data and push subscriptions, and Docker volumes hold data, not caches.
 # Dry-run by default; nothing is deleted without --force.
 
 set -u
 
 FORCE=0
-GROUP=""   # empty = all groups except browsers; otherwise one of: pkg macos dev node next browsers
-# Glob katalogów przeszukiwanych pod node_modules/.next (domyślnie wszystkie ~/projects*).
+GROUP=""   # empty = all default groups; otherwise exactly one group
+DEFAULT_GROUPS="pkg macos apps dev logs node next"
+OPT_IN_GROUPS="browsers builds chrome-sw volumes"
+# Glob of the directories searched for node_modules/.next/builds (default: every ~/projects*).
 PROJECTS_GLOB="${PROJECTS_GLOB:-$HOME/projects*}"
+# Log files older than this are deleted; younger ones above the size limit are emptied.
+LOG_MAX_AGE_DAYS=7
+LOG_TRUNCATE_MB=20
 
-# Suma odzyskiwanych kilobajtów (do końcowego podsumowania).
+# Total of reclaimable kilobytes (for the final summary).
 total_kb=0
 
 show_usage() {
     sed -n '2,/^$/p' "$0" | sed -E 's/^# ?//'
+}
+
+# Is the word on the space-separated list?
+#   in_list <word> <list>
+in_list() {
+    [[ " $2 " == *" $1 "* ]]
 }
 
 while [[ $# -gt 0 ]]; do
@@ -42,7 +62,7 @@ while [[ $# -gt 0 ]]; do
         -f|--force)
             FORCE=1; shift ;;
         -g|--group)
-            [[ -z "${2:-}" ]] && { echo "ERROR: --group requires a name (pkg, macos, dev, node, next, browsers)" >&2; exit 1; }
+            [[ -z "${2:-}" ]] && { echo "ERROR: --group requires a name ($DEFAULT_GROUPS $OPT_IN_GROUPS)" >&2; exit 1; }
             GROUP="$2"; shift 2 ;;
         -h|--help)
             show_usage; exit 0 ;;
@@ -51,15 +71,18 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-case "$GROUP" in
-    ""|pkg|macos|dev|node|next|browsers) ;;
-    *)
-        echo "ERROR: unknown group: $GROUP (use pkg, macos, dev, node, next or browsers)" >&2; exit 1 ;;
-esac
+if [[ -n "$GROUP" ]] && ! in_list "$GROUP" "$DEFAULT_GROUPS $OPT_IN_GROUPS"; then
+    echo "ERROR: unknown group: $GROUP (use one of: $DEFAULT_GROUPS $OPT_IN_GROUPS)" >&2; exit 1
+fi
 
-# Czy dana grupa ma być uruchomiona? Pusty $GROUP = wszystkie.
+# Should a default group run? An empty $GROUP means all of them.
 want_group() {
     [[ -z "$GROUP" || "$GROUP" == "$1" ]]
+}
+
+# Should an opt-in group run? Only when it was asked for by name.
+want_opt_in() {
+    [[ "$GROUP" == "$1" ]]
 }
 
 # colors (tty only)
@@ -70,12 +93,38 @@ else
     C_RESET=""; C_BOLD=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_DIM=""
 fi
 
+os="$(uname -s)"
+
+# Per-user cache directory of the platform.
+if [[ "$os" == "Darwin" ]]; then
+    USER_CACHE="$HOME/Library/Caches"
+else
+    USER_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}"
+fi
+APP_SUPPORT="$HOME/Library/Application Support"
+TMP_ROOT="${TMPDIR:-/tmp}"
+TMP_ROOT="${TMP_ROOT%/}"
+
+# Command lines of the running processes, read once. Matching against this copy
+# (instead of piping ps into grep) keeps a search from finding itself.
+RUNNING_PROCS="$(ps -axo command 2>/dev/null)"
+
 has_cmd() {
     command -v "$1" >/dev/null 2>&1
 }
 
-# Rozmiar katalogu w kilobajtach (0 gdy nie istnieje, pusty lub gdy du zawiedzie).
-# Zawsze zwraca liczbę — inaczej $((kb + $(dir_size_kb ...))) rzuca błąd składni.
+# Is a process running whose command line contains one of the given strings?
+#   any_running <text> [text...]
+any_running() {
+    local marker
+    for marker in "$@"; do
+        grep -qF -- "$marker" <<<"$RUNNING_PROCS" && return 0
+    done
+    return 1
+}
+
+# Size of a directory in kilobytes (0 when it is missing, empty or du fails).
+# Always prints a number, otherwise $((kb + $(dir_size_kb ...))) is a syntax error.
 dir_size_kb() {
     local path="$1"
     [[ -e "$path" ]] || { echo 0; return; }
@@ -84,7 +133,15 @@ dir_size_kb() {
     echo "${kb:-0}"
 }
 
-# Rozmiar czytelny dla człowieka (MB/GB) z liczby kilobajtów.
+# Size in kilobytes of the files under a directory that match a find expression.
+#   files_size_kb <dir> [find-expression...]
+files_size_kb() {
+    local dir="$1"; shift
+    [[ -d "$dir" ]] || { echo 0; return; }
+    find "$dir" -type f "$@" -exec du -k {} + 2>/dev/null | awk '{ s += $1 } END { print s + 0 }'
+}
+
+# Human-readable size (MB/GB) from a number of kilobytes.
 human_size() {
     local kb="$1"
     awk -v kb="$kb" 'BEGIN {
@@ -94,14 +151,14 @@ human_size() {
     }'
 }
 
-# Zamień rozmiar w formacie brew ("24.0GB", "500MB", "1.2KB", "900B") na KB.
-# Zwraca 0, gdy nie uda się sparsować.
-brew_size_to_kb() {
+# Turn the first size written like "24.0GB", "500MB", "1.2kB" or "900B" (the format
+# of brew and docker) into kilobytes. Prints 0 when there is none.
+size_to_kb() {
     awk '{
         for (i = 1; i <= NF; i++) {
-            if ($i ~ /^[0-9.]+[KMGT]?B$/) {
-                num = $i; sub(/[KMGT]?B$/, "", num);
-                unit = $i; sub(/^[0-9.]+/, "", unit);
+            if ($i ~ /^[0-9.]+[kKMGT]?B$/) {
+                num = $i; sub(/[kKMGT]?B$/, "", num);
+                unit = toupper($i); sub(/^[0-9.]+/, "", unit);
                 if (unit == "B")  { print int(num / 1024); exit }
                 if (unit == "KB") { print int(num); exit }
                 if (unit == "MB") { print int(num * 1024); exit }
@@ -113,24 +170,38 @@ brew_size_to_kb() {
     }'
 }
 
-# Zgłoś kategorię o znanym rozmiarze (w KB): dolicz do sumy, wypisz wiersz raportu,
-# a przy --force wykonaj komendę czyszczącą.
-#   report_size <label> <clean-command> <kb>
-report_size() {
-    local label="$1" clean_cmd="$2" kb="$3"
+# Add a category of a known size (in KB) to the total and print its report row.
+#   print_row <label> <kb>
+print_row() {
+    local label="$1" kb="$2"
     total_kb=$((total_kb + kb))
 
     local size; size="$(human_size "$kb")"
 
     if [[ "$FORCE" -eq 1 ]]; then
         printf "  %s%-22s%s %s%s%s\n" "$C_BOLD" "$label" "$C_RESET" "$C_DIM" "$size" "$C_RESET"
-        eval "$clean_cmd" >/dev/null 2>&1 || true
     else
         printf "  %s[DRY-RUN]%s %-22s %s%s%s\n" "$C_YELLOW" "$C_RESET" "$label" "$C_DIM" "$size" "$C_RESET"
     fi
 }
 
-# Zgłoś kategorię, licząc rozmiar ze wskazanych ścieżek (du). Rozmiar PRZED usunięciem.
+# Print a category that is left alone, with the reason. It does not count toward the total.
+#   print_skipped <label> <kb> <reason>
+print_skipped() {
+    printf "  %s%-22s %s, skipped: %s%s\n" "$C_DIM" "$1" "$(human_size "$2")" "$3" "$C_RESET"
+}
+
+# Report a category of a known size (in KB) and, with --force, run its cleaning command.
+#   report_size <label> <clean-command> <kb>
+report_size() {
+    local label="$1" clean_cmd="$2" kb="$3"
+    print_row "$label" "$kb"
+    if [[ "$FORCE" -eq 1 ]]; then
+        eval "$clean_cmd" >/dev/null 2>&1 || true
+    fi
+}
+
+# Report a category whose size is measured with du on the given paths, before deleting.
 #   report <label> <clean-command> <path> [path...]
 report() {
     local label="$1"; shift
@@ -143,38 +214,141 @@ report() {
     report_size "$label" "$clean_cmd" "$kb"
 }
 
+# Report the given paths and, with --force, delete exactly those. Prints nothing
+# when none of them exists.
+#   report_rm <label> <path> [path...]
+report_rm() {
+    local label="$1"; shift
+
+    local kb=0 p existing=()
+    for p in "$@"; do
+        [[ -e "$p" ]] || continue
+        existing+=("$p")
+        kb=$((kb + $(dir_size_kb "$p")))
+    done
+    [[ "${#existing[@]}" -eq 0 ]] && return
+
+    print_row "$label" "$kb"
+    if [[ "$FORCE" -eq 1 ]]; then
+        rm -rf -- "${existing[@]}" 2>/dev/null || true
+    fi
+}
+
+# Like report_rm, but leaves the paths alone while their application is running:
+# it keeps these files open and may misbehave when they vanish.
+#   report_app <label> <app name> <process markers separated by |> <path> [path...]
+report_app() {
+    local label="$1" app="$2" markers_joined="$3"; shift 3
+
+    local markers=()
+    IFS='|' read -r -a markers <<<"$markers_joined"
+
+    if any_running "${markers[@]}"; then
+        local kb=0 p
+        for p in "$@"; do
+            kb=$((kb + $(dir_size_kb "$p")))
+        done
+        [[ "$kb" -gt 0 ]] && print_skipped "$label" "$kb" "$app is running"
+        return
+    fi
+    report_rm "$label" "$@"
+}
+
+# Caches that every Chromium-based desktop application (Electron and the like)
+# keeps in its data directory and builds again on start. An application is
+# recognized by these directories, so no list of applications is needed, and it
+# is running when some process was started with its data directory.
+report_electron_caches() {
+    local kb=0 running_kb=0 running_apps="" paths=()
+    local app_dir name sub app_kb app_paths
+
+    for app_dir in "$APP_SUPPORT"/*/; do
+        app_dir="${app_dir%/}"
+        app_paths=()
+        for sub in "Cache" "Code Cache" "GPUCache" "CachedData"; do
+            [[ -d "$app_dir/$sub" ]] && app_paths+=("$app_dir/$sub")
+        done
+        [[ "${#app_paths[@]}" -eq 0 ]] && continue
+
+        app_kb=0
+        for sub in "${app_paths[@]}"; do
+            app_kb=$((app_kb + $(dir_size_kb "$sub")))
+        done
+
+        name="$(basename "$app_dir")"
+        if any_running "--user-data-dir=$app_dir"; then
+            running_kb=$((running_kb + app_kb))
+            running_apps="${running_apps:+$running_apps, }$name"
+        else
+            kb=$((kb + app_kb))
+            paths+=("${app_paths[@]}")
+        fi
+    done
+
+    if [[ "${#paths[@]}" -gt 0 ]]; then
+        print_row "Electron app caches" "$kb"
+        if [[ "$FORCE" -eq 1 ]]; then
+            rm -rf -- "${paths[@]}" 2>/dev/null || true
+        fi
+    fi
+    [[ "$running_kb" -gt 0 ]] && print_skipped "Electron app caches" "$running_kb" "running: $running_apps"
+}
+
+# Logs of one directory: files older than LOG_MAX_AGE_DAYS are deleted. Younger
+# ones above LOG_TRUNCATE_MB are emptied in place instead, because a running
+# service keeps its log open: a deleted file would keep growing out of sight
+# until the service restarts.
+#   report_logs <label> <dir>
+report_logs() {
+    local label="$1" dir="$2"
+    [[ -d "$dir" ]] || return
+
+    local old=(-mtime "+$LOG_MAX_AGE_DAYS")
+    local big=(-mtime "-$((LOG_MAX_AGE_DAYS + 1))" -size "+${LOG_TRUNCATE_MB}M")
+
+    local kb
+    kb=$(( $(files_size_kb "$dir" "${old[@]}") + $(files_size_kb "$dir" "${big[@]}") ))
+    print_row "$label" "$kb"
+
+    if [[ "$FORCE" -eq 1 ]]; then
+        find "$dir" -type f "${old[@]}" -delete 2>/dev/null
+        find "$dir" -type f "${big[@]}" -exec sh -c ': > "$1"' _ {} \; 2>/dev/null
+    fi
+}
+
 section() {
     echo
     echo "${C_BOLD}$1${C_RESET}"
 }
 
-# Skan katalogów per-projekt (node_modules, .next) w PROJECTS_GLOB: raportuje
-# każde trafienie z rozmiarem, sumuje subtotal do total_kb, a przy --force usuwa.
-#   scan_projects <find-name>   (np. node_modules albo .next)
-scan_projects() {
-    local find_name="$1"
-
-    # Rozwiń glob do listy istniejących katalogów (nullglob, żeby przy braku
-    # dopasowań nie został literalny wzorzec). Zostaw tylko katalogi.
+# Fill PROJECT_ROOTS with the existing directories matched by PROJECTS_GLOB
+# (nullglob, so that a glob without matches does not stay as literal text).
+PROJECT_ROOTS=()
+find_project_roots() {
+    PROJECT_ROOTS=()
     shopt -s nullglob
-    local roots=() d
+    local d
     for d in $PROJECTS_GLOB; do
-        [[ -d "$d" ]] && roots+=("$d")
+        [[ -d "$d" ]] && PROJECT_ROOTS+=("$d")
     done
     shopt -u nullglob
 
-    if [[ "${#roots[@]}" -eq 0 ]]; then
+    if [[ "${#PROJECT_ROOTS[@]}" -eq 0 ]]; then
         echo "  ${C_DIM}no directories match $PROJECTS_GLOB, skipped${C_RESET}"
-        return
+        return 1
     fi
+}
 
+# Report every directory from a NUL-separated list on stdin with its size, add
+# the subtotal to total_kb and, with --force, delete the directories.
+report_dirs() {
     local sub_kb=0 hit kb
     while IFS= read -r -d '' hit; do
         kb="$(dir_size_kb "$hit")"
         sub_kb=$((sub_kb + kb))
         printf "  %s%-12s%s %s\n" "$C_DIM" "$(human_size "$kb")" "$C_RESET" "$hit"
         [[ "$FORCE" -eq 1 ]] && rm -rf "$hit"
-    done < <(find "${roots[@]}" -maxdepth 3 -type d -name "$find_name" -prune -print0 2>/dev/null)
+    done
 
     total_kb=$((total_kb + sub_kb))
 
@@ -186,21 +360,49 @@ scan_projects() {
     fi
 }
 
+# Scan of per-project directories (node_modules, .next) in PROJECTS_GLOB.
+#   scan_projects <find-name>   (for example node_modules or .next)
+scan_projects() {
+    local find_name="$1"
+    find_project_roots || return
+    report_dirs < <(find "${PROJECT_ROOTS[@]}" -maxdepth 3 -type d -name "$find_name" -prune -print0 2>/dev/null)
+}
+
+# Scan of desktop application builds in PROJECTS_GLOB. A build directory is
+# recognized by what the build tool leaves in it, not by its name, because
+# "release", "out" or "dist" may just as well hold files that nothing can rebuild:
+#   - electron-builder writes builder-debug.yml / builder-effective-config.yaml
+#     into its output directory,
+#   - SwiftPM builds into .build next to Package.swift.
+scan_builds() {
+    find_project_roots || return
+    report_dirs < <(
+        {
+            find "${PROJECT_ROOTS[@]}" -maxdepth 4 -name node_modules -prune -o -type f \
+                \( -name builder-debug.yml -o -name builder-effective-config.yaml \) -print 2>/dev/null \
+                | while IFS= read -r marker; do dirname "$marker"; done
+            find "${PROJECT_ROOTS[@]}" -maxdepth 3 -name node_modules -prune -o -type d -name .build -print 2>/dev/null \
+                | while IFS= read -r build_dir; do
+                    [[ -f "$(dirname "$build_dir")/Package.swift" ]] && echo "$build_dir"
+                done
+        } | sort -u | tr '\n' '\0'
+    )
+}
+
 echo "${C_BOLD}disk-cleanup${C_RESET} — $([[ "$FORCE" -eq 1 ]] && echo "${C_RED}FORCE (deleting)${C_RESET}" || echo "${C_GREEN}dry-run${C_RESET}")"
 
-os="$(uname -s)"
-
-# --- Menedżery pakietów: npm / yarn / pnpm / bun / brew / docker (grupa: pkg) ---
+# --- Package managers: npm / yarn / pnpm / bun / brew / docker (group: pkg) ---
 if want_group pkg; then
     section "Package managers"
 
     if has_cmd npm; then
-        # `npm cache verify` zamiast `clean --force`: npm@5+ ma samonaprawiający się
-        # cache, więc verify usuwa tylko nieużywane/uszkodzone wpisy i kompresuje
-        # resztę, zamiast kasować wszystko. Bezpieczniejsze, ale odzyskuje mniej —
-        # dlatego NIE pokazujemy rozmiaru całego katalogu cache jako "do odzyskania"
-        # (byłby mylący). Raportujemy 0 KB i sam fakt weryfikacji.
-        report_size "npm cache verify" "npm cache verify" 0
+        npm_cache="$(npm config get cache 2>/dev/null)"
+        if [[ -n "$npm_cache" ]]; then
+            # Only _cacache is reported: it is what `npm cache clean` empties.
+            report "npm cache" "npm cache clean --force" "$npm_cache/_cacache"
+            # Packages that npx installed to run them once; npx fetches them again.
+            report_rm "npx cache" "$npm_cache/_npx"
+        fi
     fi
 
     if has_cmd yarn; then
@@ -210,17 +412,20 @@ if want_group pkg; then
     if has_cmd pnpm; then
         report "pnpm store" "pnpm store prune" "$(pnpm store path 2>/dev/null)"
     fi
+    # Registry metadata and dlx packages of pnpm (the store is a separate directory).
+    report_rm "pnpm cache" "$USER_CACHE/pnpm"
 
     if has_cmd bun; then
         report "bun cache" "bun pm cache rm" "$HOME/.bun/install/cache"
     fi
 
     if has_cmd brew; then
-        # Rozmiar bierzemy WPROST od brew (linia "would free" z dry-run), nie z du
-        # na brew --cache — bo `brew cleanup` usuwa tylko część katalogu cache.
-        # --prune=all czyści też cały cache pobrań, więc raport = realny odzysk.
+        # The size comes straight from brew (the "would free" line of a dry run),
+        # not from du on `brew --cache`, because `brew cleanup` deletes only a part
+        # of that directory. --prune=all also empties the download cache, so the
+        # report equals what is really freed.
         brew_kb=$(brew cleanup --prune=all -s --dry-run 2>/dev/null \
-            | grep -i "would free" | brew_size_to_kb)
+            | grep -i "would free" | size_to_kb)
         report_size "brew cleanup" "brew cleanup --prune=all -s" "${brew_kb:-0}"
     fi
 
@@ -231,10 +436,10 @@ if want_group pkg; then
     fi
 fi
 
-# --- Cache systemowe macOS (grupa: macos) ---
-# Uwaga: NIE czyścimy hurtem całego ~/Library/Caches — to worek zawierający m.in.
-# Homebrew, pip i Playwright (liczone osobno powyżej) oraz cache aplikacji, które
-# bywają potrzebne. Bierzemy tylko konkretne, znane katalogi deweloperskie.
+# --- macOS system caches (group: macos) ---
+# The whole ~/Library/Caches is NOT emptied in one go: it is a bag that holds,
+# among others, Homebrew, pip and Playwright (counted separately) and caches of
+# applications that may still be needed. Only specific, known directories go.
 if want_group macos && [[ "$os" == "Darwin" ]]; then
     section "macOS caches"
 
@@ -248,23 +453,49 @@ if want_group macos && [[ "$os" == "Darwin" ]]; then
             "$HOME/Library/Caches/CocoaPods"
     fi
 
-    if [[ ! -d "$HOME/Library/Developer/Xcode/DerivedData" && ! -d "$HOME/Library/Caches/CocoaPods" ]]; then
-        echo "  ${C_DIM}no Xcode/CocoaPods caches found${C_RESET}"
-    fi
+    # Precompiled modules of clang and swift; the compiler builds them again.
+    darwin_cache="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)"
+    [[ -n "$darwin_cache" ]] && report_rm "clang module cache" "${darwin_cache%/}/clang"
 fi
 
-# --- Inne dev cache (grupa: dev) ---
+# --- Application caches (group: apps) ---
+# Each of these is built again by its application. A running application is
+# skipped, so close it first to have its cache cleaned.
+if want_group apps && [[ "$os" == "Darwin" ]]; then
+    section "Application caches"
+
+    # Streamed music only: songs downloaded for offline use live in Application Support.
+    report_app "Spotify cache" "Spotify" ".app/Contents/MacOS/Spotify" \
+        "$USER_CACHE/com.spotify.client/Data"
+
+    report_app "Chrome cache" "Google Chrome" "/Google Chrome.app/Contents/MacOS/" \
+        "$USER_CACHE/Google/Chrome"
+
+    report_app "Camera Raw cache" "Lightroom or Photoshop" \
+        ".app/Contents/MacOS/Adobe Lightroom|.app/Contents/MacOS/Adobe Photoshop" \
+        "$USER_CACHE"/Adobe\ Camera\ Raw*
+
+    report_electron_caches
+
+    # Update packages that applications downloaded and have already installed.
+    report_rm "App updater caches" "$USER_CACHE"/*-updater \
+        "$APP_SUPPORT/Google/GoogleUpdater/crx_cache"
+fi
+
+# --- Other dev caches (group: dev) ---
 if want_group dev; then
     section "Dev caches"
 
     if has_cmd pip3; then
-        # Pytamy pip o właściwy katalog (macOS vs Linux vs XDG_CACHE_HOME) — inaczej
-        # sumowanie dwóch ścieżek dublowałoby rozmiar przy symlinku.
+        # pip is asked for the right directory (macOS vs Linux vs XDG_CACHE_HOME),
+        # otherwise adding up two paths would double the size when one is a symlink.
         report "pip cache" "pip3 cache purge" "$(pip3 cache dir 2>/dev/null)"
     fi
 
     if has_cmd go; then
         report "go build cache" "go clean -cache" "$(go env GOCACHE 2>/dev/null)"
+        # Downloaded modules; go fetches the ones a build needs again.
+        report "go module cache" "go clean -modcache" "$(go env GOMODCACHE 2>/dev/null)"
     fi
 
     if [[ -d "$HOME/.cargo/registry" ]]; then
@@ -275,12 +506,41 @@ if want_group dev; then
     if [[ -d "$HOME/.gradle/caches" ]]; then
         report "gradle caches" "rm -rf \"$HOME/.gradle/caches\"" "$HOME/.gradle/caches"
     fi
+
+    # Node headers for building native addons.
+    report_rm "node-gyp cache" "$USER_CACHE/node-gyp"
+    # Electron binaries and the tools electron-builder downloads.
+    report_rm "Electron downloads" "$USER_CACHE/electron" "$USER_CACHE/electron-builder"
+    # Type definitions the TypeScript language server acquires for JS projects.
+    report_rm "TypeScript types" "$USER_CACHE/typescript"
+    report_rm "ffmpeg-static cache" "$USER_CACHE/ffmpeg-static-nodejs"
+    # Compiled code that Node and Playwright keep in the temporary directory.
+    report_rm "Node compile cache" "$TMP_ROOT/node-compile-cache"
+    report_rm "Playwright transforms" "$TMP_ROOT"/playwright-transform-cache-*
+    # Archives of the Node versions nvm has installed (what `nvm cache clear` deletes).
+    report_rm "nvm cache" "${NVM_DIR:-$HOME/.nvm}/.cache"
+fi
+
+# --- Logs (group: logs) ---
+if want_group logs; then
+    section "Logs"
+
+    if [[ "$os" == "Darwin" ]]; then
+        report_logs "User logs" "$HOME/Library/Logs"
+        report_logs "Google Drive logs" "$APP_SUPPORT/Google/DriveFS/Logs"
+    fi
+
+    if has_cmd brew; then
+        report_logs "brew service logs" "$(brew --prefix 2>/dev/null)/var/log"
+    fi
+
+    report_logs "Ollama logs" "$HOME/.ollama/logs"
 fi
 
 # --- Test browsers (group: browsers) ---
 # Not part of the default run: Playwright tests and Puppeteer PDFs fail until the
 # browsers are downloaded again, so they go only when asked for by name.
-if [[ "$GROUP" == "browsers" ]]; then
+if want_opt_in browsers; then
     section "Browsers"
 
     if [[ -d "$HOME/Library/Caches/ms-playwright" ]]; then
@@ -293,23 +553,77 @@ if [[ "$GROUP" == "browsers" ]]; then
     fi
 fi
 
-# --- node_modules (grupa: node; per-projekt w PROJECTS_GLOB) ---
+# --- Desktop application builds (group: builds) ---
+# Not part of the default run: a packaged application takes minutes to build again.
+if want_opt_in builds; then
+    section "Desktop builds in $PROJECTS_GLOB"
+    scan_builds
+fi
+
+# --- Chrome service workers (group: chrome-sw) ---
+# Not part of the default run: websites register their workers again on the next
+# visit, but until then they have no offline data and send no push notifications.
+if want_opt_in chrome-sw; then
+    section "Chrome service workers"
+
+    chrome_sw=()
+    for sw_dir in "$APP_SUPPORT/Google/Chrome"/*/"Service Worker"; do
+        [[ -d "$sw_dir" ]] && chrome_sw+=("$sw_dir")
+    done
+
+    if [[ "${#chrome_sw[@]}" -eq 0 ]]; then
+        echo "  ${C_DIM}none found${C_RESET}"
+    else
+        report_app "Service workers" "Google Chrome" "/Google Chrome.app/Contents/MacOS/" "${chrome_sw[@]}"
+    fi
+fi
+
+# --- Unused Docker volumes (group: volumes) ---
+# Not part of the default run: a volume holds data (a database, for example), and
+# one that no container uses right now may belong to a project that is only stopped.
+if want_opt_in volumes; then
+    section "Docker volumes not used by any container"
+
+    if has_cmd docker && docker info >/dev/null 2>&1; then
+        unused_volumes="$(docker volume ls -q -f dangling=true 2>/dev/null)"
+        if [[ -z "$unused_volumes" ]]; then
+            echo "  ${C_DIM}none found${C_RESET}"
+        else
+            while IFS= read -r volume; do
+                echo "  ${C_DIM}$volume${C_RESET}"
+            done <<<"$unused_volumes"
+            # The size comes from docker itself: volumes live inside its own storage.
+            volumes_kb=$(docker system df --format '{{.Type}}\t{{.Reclaimable}}' 2>/dev/null \
+                | awk -F'\t' '$1 == "Local Volumes" { print $2 }' | size_to_kb)
+            report_size "docker volume prune" "docker volume prune -af" "${volumes_kb:-0}"
+        fi
+    elif has_cmd docker; then
+        echo "  ${C_DIM}docker: daemon not running, skipped${C_RESET}"
+    else
+        echo "  ${C_DIM}docker: not installed, skipped${C_RESET}"
+    fi
+fi
+
+# --- node_modules (group: node; per project in PROJECTS_GLOB) ---
 if want_group node; then
     section "node_modules in $PROJECTS_GLOB"
     scan_projects node_modules
 fi
 
-# --- .next (grupa: next; cache buildu Next.js, per-projekt) ---
+# --- .next (group: next; Next.js build cache, per project) ---
 if want_group next; then
     section ".next in $PROJECTS_GLOB"
     scan_projects .next
 fi
 
-# --- Podsumowanie ---
+# --- Summary ---
 echo
 if [[ "$FORCE" -eq 1 ]]; then
     echo "${C_BOLD}${C_GREEN}Freed: ~$(human_size "$total_kb")${C_RESET}"
 else
     echo "${C_BOLD}Reclaimable: ~$(human_size "$total_kb")${C_RESET}"
     echo "${C_DIM}Run with --force to delete.${C_RESET}"
+fi
+if [[ -z "$GROUP" ]]; then
+    echo "${C_DIM}Not included, run each with --group: $OPT_IN_GROUPS${C_RESET}"
 fi
